@@ -1,9 +1,11 @@
 // headers
+#include <cerrno>
 #include <common.h>
 // stdlib
 #include <assert.h>
 #include <cstddef>
 #include <cstdint>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,20 +33,20 @@ struct Conn {
 };
 
 static void fd_set_nb(int fd) {
+  errno = 0;
   int flags = fcntl(fd, F_GETFL, 0);
+  if (errno) {
+    die("fcntl error");
+    return;
+  }
+
   flags |= O_NONBLOCK;
+
+  errno = 0;
   fcntl(fd, F_SETFL, flags);
-}
-
-// append to the back
-static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data,
-                       size_t len) {
-  buf.insert(buf.end(), data, data + len);
-}
-
-// remove from the front
-static void buf_consume(std::vector<uint8_t> &buf, size_t n) {
-  buf.erase(buf.begin(), buf.begin() + n);
+  if (errno) {
+    die("fcntl error");
+  }
 }
 
 // application callback when the listening socket is ready
@@ -54,9 +56,14 @@ static Conn *handle_accept(int fd) {
   socklen_t addrlen = sizeof(client_addr);
   int connfd = accept(fd, (struct sockaddr *)&client_addr, &addrlen);
   if (connfd < 0) {
+    msg_errno("accept() error");
     return NULL;
-    ; // error
   }
+
+  uint32_t ip = ntohl(client_addr.sin_addr.s_addr);
+  fprintf(stderr, "new client from %u.%u.%u.%u:%u\n", (ip >> 24) & 255,
+          (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
+          ntohs(client_addr.sin_port));
 
   // set the new connection fd to nonblocking mode
   fd_set_nb(connfd);
@@ -78,6 +85,7 @@ static bool try_one_request(Conn *conn) {
   uint32_t len = 0;
   memcpy(&len, conn->incoming.data(), 4);
   if (len > K_MAX_MSG) {
+    msg("too long");
     conn->want_close = true;
     return false; // want close
   }
@@ -90,44 +98,31 @@ static bool try_one_request(Conn *conn) {
 
   // Process the parsed message
   // ...
+  // got one request, do some application logic
+  printf("client says: len:%d data:%.*s\n", len, len < 100 ? len : 100,
+         request);
+
   // generate the response (echo)
   buf_append(conn->outgoing, (const uint8_t *)&len, 4);
   buf_append(conn->outgoing, request, len);
 
-  // Remove the message from 'Conn::incoming'
+  // application logic done!
+  // remove the request message from 'Conn::incoming'
   buf_consume(conn->incoming, 4 + len);
   return true; // success
-}
-
-// application callback when the socket is readable
-static void handle_read(Conn *conn) {
-  // do a nonblocking read - read some data
-  uint8_t buf[64 * 1024];
-  ssize_t rv = read(conn->fd, buf, sizeof(buf));
-  if (rv <= 0) { // handle IO error (rv < 0) or EOF (rv == 0)
-    conn->want_close = true;
-    return;
-  }
-
-  // add new data to the 'Conn:incoming' buffer - got some new data
-  buf_append(conn->incoming, buf, (size_t)rv);
-
-  try_one_request(conn);
-
-  // update the readiness intention
-  if (conn->outgoing.size() > 0) { // has a response: want write
-    conn->want_read = false;
-    conn->want_write = true;
-  } // else: want read
 }
 
 // application callback when the socket is writable
 static void handle_write(Conn *conn) {
   assert(conn->outgoing.size() > 0);
   ssize_t rv = write(conn->fd, conn->outgoing.data(), conn->outgoing.size());
+  if (rv < 0 && errno == EAGAIN) {
+    return; // actually not ready
+  }
   if (rv < 0) {
+    msg_errno("write() error");
     conn->want_close = true; // error handling
-    return;
+    return;                  // error
   }
 
   // remove written data from 'outgoing'
@@ -136,8 +131,43 @@ static void handle_write(Conn *conn) {
   // update the readiness intention
   if (conn->outgoing.size() == 0) { // all data written: want read
     conn->want_read = true;
-    conn->want_write = true;
+    conn->want_write = false;
   } // else: want write
+}
+
+// application callback when the socket is readable
+static void handle_read(Conn *conn) {
+  // do a nonblocking read - read some data
+  uint8_t buf[64 * 1024];
+  ssize_t rv = read(conn->fd, buf, sizeof(buf));
+  if (rv < 0 && errno == EAGAIN) {
+    return; // actually not ready
+  }
+  if (rv < 0) { // handle IO error
+    conn->want_close = true;
+    return;
+  }
+  if (rv == 0) { // handle EOF error
+    msg_errno(conn->incoming.size() == 0 ? "client closed" : "unexpected EOF");
+    conn->want_close = true;
+    return; // want close
+  }
+
+  // add new data to the 'Conn:incoming' buffer - got some new data
+  buf_append(conn->incoming, buf, (size_t)rv);
+
+  // parse request and generated response
+  while (try_one_request(conn)) {
+  }
+
+  // update the readiness intention
+  if (conn->outgoing.size() > 0) { // has a response: want write
+    conn->want_read = false;
+    conn->want_write = true;
+    // the socket is likely ready to write in a request-response protocol
+    // try to write it without waiting for the next intention
+    return handle_write(conn);
+  } // else: want read
 }
 
 int main() {
@@ -160,6 +190,9 @@ int main() {
   if (rv) {
     die("bind()");
   }
+
+  // set the listen fd to nonblocking mode
+  fd_set_nb(fd);
 
   rv = listen(fd, SOMAXCONN);
   if (rv) {
@@ -211,6 +244,7 @@ int main() {
         if (fd2conn.size() <= (size_t)conn->fd) {
           fd2conn.resize(conn->fd + 1);
         }
+        assert(!fd2conn[conn->fd]);
         fd2conn[conn->fd] = conn;
       }
     }
@@ -218,6 +252,10 @@ int main() {
     // handle connection sockets
     for (size_t i = 1; i < poll_args.size(); ++i) { // note: skip the 1st
       uint32_t ready = poll_args[i].revents;
+      if (ready == 0) {
+        continue;
+      }
+
       Conn *conn = fd2conn[poll_args[i].fd];
       if (ready & POLLIN) {
         handle_read(conn); // application logic
