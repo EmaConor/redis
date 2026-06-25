@@ -15,6 +15,7 @@
 
 // 1 << 10 = 1KiB / 1 << 20 = 1MiB / 1 << 30 = 1GiB
 constexpr size_t K_MAX_MSG = 32 << 20; // likely larger than the kernel buffer
+constexpr size_t K_MAX_ARGS = 200 * 1000;
 
 /*
  * They are already defined in <netinet/in.h>
