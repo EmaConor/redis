@@ -103,7 +103,7 @@ static int32_t recv_res(int fd) {
   return 0;
 }
 
-int main(int argc, char *argv[]) {
+int main(int argc, char **argv) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     die("socket()");

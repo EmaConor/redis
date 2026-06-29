@@ -8,12 +8,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # compile_commands.json for clangd
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_executable(server src/server.cpp)
+add_executable(server src/server.cpp src/hashtable.cpp)
 add_executable(client src/client.cpp)
 
 target_include_directories(server PRIVATE include)
 target_include_directories(client PRIVATE include)
 
 # warnings
-target_compile_options(server PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(server PRIVATE -Wall -Wextra)
 target_compile_options(client PRIVATE -Wall -Wextra -Wpedantic)

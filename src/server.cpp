@@ -1,11 +1,11 @@
 // headers
+#include "hashtable.h"
 #include <cerrno>
 #include <common.h>
 // stdlib
 #include <assert.h>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,8 +26,8 @@
 // Response::status
 enum {
   RES_OK = 0,
-  RES_ERR = 1,
-  RES_NX = 2,
+  RES_ERR = 1, // error
+  RES_NX = 2,  // key not found
 };
 
 struct Conn {
@@ -48,6 +48,34 @@ struct Response {
   uint32_t status = 0;
   std::vector<uint8_t> data;
 };
+
+// global states
+static struct {
+  HMap db; // top-level hashtable
+} g_data;
+
+// KV pair for the top-level hashtable
+struct Entry {
+  struct HNode node; // hashtable node
+  std::string key;
+  std::string val;
+};
+
+// equality comparison for 'struct Entry'
+static bool entry_eq(HNode *lhs, HNode *rhs) {
+  struct Entry *le = container_of(lhs, struct Entry, node);
+  struct Entry *re = container_of(rhs, struct Entry, node);
+  return le->key == re->key;
+}
+
+// FNV hash
+static uint64_t str_hash(const uint8_t *data, size_t len) {
+  uint32_t h = 0x811C9DC5;
+  for (size_t i = 0; i < len; i++) {
+    h = (h + data[i]) * 0x01000193;
+  }
+  return h;
+}
 
 static void fd_set_nb(int fd) {
   errno = 0;
@@ -145,23 +173,60 @@ static int32_t parse_req(const uint8_t *data, size_t size,
   return 0;
 }
 
-// placeholder; implemented later
-static std::map<std::string, std::string> g_data = {
-    {"nombre", "Emanuel"}, {"edad", "20"}, {"ciudad", "Medellin"}};
+static void do_get(std::vector<std::string> &cmd, Response &out) {
+  // a dummy 'Entry' just for the lookup
+  Entry key;
+  key.key.swap(cmd[1]);
+  key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+  // hashtable lookup
+  HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+  if (!node) {
+    out.status = RES_NX;
+    return;
+  }
+  // copy the value
+  const std::string &val = container_of(node, Entry, node)->val;
+  assert(val.size() <= K_MAX_MSG);
+  out.data.assign(val.begin(), val.end());
+}
+
+static void do_set(std::vector<std::string> &cmd, Response &) {
+  Entry key;
+  key.key.swap(cmd[1]);
+  key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+  // hashtable lookup
+  HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+  if (node) {
+    // found, update the value
+    container_of(node, Entry, node)->val.swap(cmd[2]);
+  } else {
+    // not found, allocate and insert a new pair
+    Entry *ent = new Entry();
+    ent->key.swap(key.key);
+    ent->node.hcode = key.node.hcode;
+    ent->val.swap(cmd[2]);
+    hm_insert(&g_data.db, &ent->node);
+  }
+}
+
+static void do_del(std::vector<std::string> &cmd, Response &) {
+  Entry key;
+  key.key.swap(cmd[1]);
+  key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+  // hashtable delete
+  HNode *node = hm_delete(&g_data.db, &key.node, &entry_eq);
+  if (node) { // deallocate the pair
+    delete container_of(node, Entry, node);
+  }
+}
 
 static void do_request(std::vector<std::string> &cmd, Response &out) {
   if (cmd.size() == 2 && cmd[0] == "get") {
-    auto it = g_data.find(cmd[1]);
-    if (it == g_data.end()) {
-      out.status = RES_NX; // not found
-      return;
-    }
-    const std::string &val = it->second;
-    out.data.assign(val.begin(), val.end());
+    return do_get(cmd, out);
   } else if (cmd.size() == 3 && cmd[0] == "set") {
-    g_data[cmd[1]].swap(cmd[2]);
+    return do_set(cmd, out);
   } else if (cmd.size() == 2 && cmd[0] == "del") {
-    g_data.erase(cmd[1]);
+    return do_del(cmd, out);
   } else {
     out.status = RES_ERR; // unrecognized command
   }

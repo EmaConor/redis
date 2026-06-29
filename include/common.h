@@ -17,6 +17,12 @@
 constexpr size_t K_MAX_MSG = 32 << 20; // likely larger than the kernel buffer
 constexpr size_t K_MAX_ARGS = 200 * 1000;
 
+#define container_of(ptr, type, member)                                        \
+  ({                                                                           \
+    const typeof(((type *)0)->member) *__mptr = (ptr);                         \
+    (type *)((char *)__mptr - offsetof(type, member));                         \
+  })
+
 /*
  * They are already defined in <netinet/in.h>
  * struct in_addr {
